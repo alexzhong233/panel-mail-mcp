@@ -145,6 +145,7 @@ class PanelNode:
     api_token: str = ""
     verify_tls: bool = True
     panel_type: str = "xui"  # "sui" (2S-UI / S-UI) or "xui" (3x-ui / x-ui)
+    cluster_master: bool = False
 
     @property
     def is_sui(self) -> bool:
@@ -160,6 +161,7 @@ class PanelNode:
                 "name": self.name,
                 "region": self.region,
                 "panel_type": self.panel_type,
+                "cluster_master": True if self.cluster_master else None,
                 "origin": _public_origin(self.base_url),
                 "auth_mode": "api_token" if self.api_token else "session_login",
                 "session_capable": self.has_session_creds,
@@ -228,6 +230,7 @@ def _panel_node_from_dict(
     region = str(item.get("region", "")).strip()
     verify_tls = bool(item.get("verify_tls", True))
     panel_type = _normalize_panel_type(str(item.get("panel_type", "xui")))
+    cluster_master = bool(item.get("cluster_master") or item.get("master") or False)
     if not name or not base_url:
         raise RuntimeError(f"{label} is missing required field(s): name, base_url.")
     if not api_token and (not username or not password):
@@ -243,6 +246,7 @@ def _panel_node_from_dict(
         api_token=api_token,
         verify_tls=verify_tls,
         panel_type=panel_type,
+        cluster_master=cluster_master,
     )
 
 

@@ -26,7 +26,7 @@ Configure nodes and mailboxes directly in Cloud Run **Variables & Secrets** or a
 
 - **VPS Panel nodes (`PANEL_NODE_<NAME>` or `XUI_NODE_<NAME>`)** — set `"panel_type":"2sui"` (or `"sui"`) for `2S-UI` / `S-UI`, or omit/`"xui"` for `3x-ui`. Adding optional `"username"` + `"password"` on a `2S-UI` node enables `get_target_stats`, `get_cluster_status`, and `reconcile_cluster`:
   ```yaml
-  XUI_NODE_TOKYO: '{"region":"JP","panel_type":"2sui","base_url":"https://jp.example.com:2053/secret-path","api_token":"replace_token","username":"replace_user","password":"replace_pass","verify_tls":true}'
+  XUI_NODE_TOKYO: '{"region":"JP","panel_type":"2sui","cluster_master":true,"base_url":"https://jp.example.com:2053/secret-path","api_token":"replace_token","username":"replace_user","password":"replace_pass","verify_tls":true}'
   XUI_NODE_US: '{"region":"US","panel_type":"2sui","base_url":"https://us.example.com:2053/secret-path","api_token":"replace_token","verify_tls":true}'
   ```
 - **Mail accounts (`MAIL_ACCOUNT_<NAME>`)** — also accepts `MAIL_QQ_<NAME>`, `MAIL_163_<NAME>`, `MAIL_OUTLOOK_<NAME>`:

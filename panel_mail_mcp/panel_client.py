@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
@@ -288,26 +289,32 @@ class PanelClient:
             raw_clients = (cl_body.get("obj") or {}).get("clients") or []
             total_up = sum(int(c.get("up") or 0) for c in raw_clients if isinstance(c, dict))
             total_down = sum(int(c.get("down") or 0) for c in raw_clients if isinstance(c, dict))
+            node_clients = [
+                _compact_dict(
+                    {
+                        "email": str(c.get("name") or ""),
+                        "enable": bool(c.get("enable", True)),
+                        "up_gb": _bytes_to_gb(int(c.get("up") or 0)),
+                        "down_gb": _bytes_to_gb(int(c.get("down") or 0)),
+                        "total_gb": _bytes_to_gb(
+                            int(c.get("up") or 0) + int(c.get("down") or 0)
+                        ),
+                    }
+                )
+                for c in raw_clients
+                if isinstance(c, dict)
+            ]
             items: list[dict[str, Any]] = []
             for ib in inbounds:
                 if not isinstance(ib, dict):
                     continue
                 ib_id = ib.get("id")
-                matched = [
-                    _compact_dict(
-                        {
-                            "email": str(c.get("name") or ""),
-                            "enable": bool(c.get("enable", True)),
-                            "up_gb": _bytes_to_gb(int(c.get("up") or 0)),
-                            "down_gb": _bytes_to_gb(int(c.get("down") or 0)),
-                            "total_gb": _bytes_to_gb(
-                                int(c.get("up") or 0) + int(c.get("down") or 0)
-                            ),
-                        }
-                    )
+                matched_clients = [
+                    c
                     for c in raw_clients
                     if isinstance(c, dict) and ib_id in (c.get("inbounds") or [])
                 ]
+                user_names = [str(c.get("name") or "") for c in matched_clients if c.get("name")]
                 entry = _compact_dict(
                     {
                         "id": ib_id,
@@ -315,28 +322,32 @@ class PanelClient:
                         "protocol": str(ib.get("type") or "").strip(),
                         "port": ib.get("listen_port"),
                         "enable": bool(ib.get("enable", True)),
-                        "client_count": len(matched),
-                        "active_client_count": sum(1 for c in matched if c.get("enable")),
+                        "client_count": len(matched_clients),
+                        "active_client_count": sum(
+                            1 for c in matched_clients if bool(c.get("enable", True))
+                        ),
+                        "users": user_names if user_names else None,
                     }
                 )
-                if matched:
-                    entry["clients"] = matched
                 if detail:
                     entry["raw"] = ib
                 items.append(entry)
-            return _compact_dict(
+            summary_row = _compact_dict(
                 {
                     "node": node.name,
                     "region": node.region,
                     "panel_type": "sui",
                     "ok": True,
                     "inbound_count": len(items),
+                    "client_count": len(node_clients),
                     "up_gb": _bytes_to_gb(total_up),
                     "down_gb": _bytes_to_gb(total_down),
                     "total_gb": _bytes_to_gb(total_up + total_down),
+                    "clients": node_clients if node_clients else None,
                     "inbounds": items,
                 }
             )
+            return summary_row
 
         async with httpx.AsyncClient(
             verify=node.verify_tls, timeout=self._timeout, follow_redirects=True
@@ -407,26 +418,38 @@ class PanelClient:
                     client,
                     node,
                     [
-                        "/apiv2/status?r=cpu,mem,net,uptime,sbd",
-                        "/api/status?r=cpu,mem,net,uptime,sbd",
+                        "/apiv2/status?r=cpu,mem,dsk,net,sbd,sys",
+                        "/api/status?r=cpu,mem,dsk,net,sbd,sys",
                     ],
                 )
             obj = body.get("obj") or {}
             if not isinstance(obj, dict):
                 obj = {}
             mem = obj.get("mem") or {}
+            dsk = obj.get("dsk") or {}
             net = obj.get("net") or {}
             sbd = obj.get("sbd") or {}
+            sys_info = obj.get("sys") or {}
             sbd_stats = sbd.get("stats") or {}
             mem_used = mem.get("current") or 0
             mem_total = mem.get("total") or 0
-            uptime = obj.get("uptime") or sbd_stats.get("Uptime")
+            disk_used = dsk.get("current") or 0
+            disk_total = dsk.get("total") or 0
+            boot_time = sys_info.get("bootTime")
+            sys_uptime = (
+                max(0, int(time.time()) - int(boot_time))
+                if isinstance(boot_time, (int, float)) and boot_time > 0
+                else None
+            )
+            uptime = obj.get("uptime") or sys_uptime or sbd_stats.get("Uptime")
             result = _compact_dict(
                 {
                     "node": node.name,
                     "region": node.region,
                     "panel_type": "sui",
                     "ok": True,
+                    "app_version": str(sys_info.get("appVersion") or "").strip(),
+                    "core_version": str(sbd.get("version") or "").strip(),
                     "uptime": _format_uptime(uptime),
                     "core_state": "running" if sbd.get("running") else "stopped",
                     "xray_state": "running" if sbd.get("running") else "stopped",
@@ -434,6 +457,9 @@ class PanelClient:
                     "mem_used_mb": _bytes_to_mb(mem_used),
                     "mem_total_mb": _bytes_to_mb(mem_total),
                     "mem_pct": _pct(mem_used, mem_total),
+                    "disk_used_gb": _bytes_to_gb(disk_used) if disk_total else None,
+                    "disk_total_gb": _bytes_to_gb(disk_total) if disk_total else None,
+                    "disk_pct": _pct(disk_used, disk_total),
                     "net_sent_gb": _bytes_to_gb(net.get("sent") or 0),
                     "net_recv_gb": _bytes_to_gb(net.get("recv") or 0),
                 }
@@ -552,6 +578,13 @@ class PanelClient:
         obj = body.get("obj") or {}
         raw_items = obj.get("items") or []
         raw_summary = obj.get("summary") or {}
+        total_up_bytes = int(raw_summary.get("totalUp") or 0)
+        total_down_bytes = int(raw_summary.get("totalDown") or 0)
+        total_bytes = int(
+            raw_summary.get("total")
+            or raw_summary.get("totalTraffic")
+            or (total_up_bytes + total_down_bytes)
+        )
         summary = _compact_dict(
             {
                 "node": node.name,
@@ -559,9 +592,9 @@ class PanelClient:
                 "ok": True,
                 "total_sites": int(raw_summary.get("totalSites") or obj.get("total") or len(raw_items)),
                 "returned": len(raw_items),
-                "total_up_gb": _bytes_to_gb(raw_summary.get("totalUp") or 0),
-                "total_down_gb": _bytes_to_gb(raw_summary.get("totalDown") or 0),
-                "total_gb": _bytes_to_gb(raw_summary.get("totalTraffic") or 0),
+                "total_up_gb": _bytes_to_gb(total_up_bytes),
+                "total_down_gb": _bytes_to_gb(total_down_bytes),
+                "total_gb": _bytes_to_gb(total_bytes),
             }
         )
         rows: list[dict[str, Any]] = []

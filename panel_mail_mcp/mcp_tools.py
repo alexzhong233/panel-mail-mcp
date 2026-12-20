@@ -51,6 +51,9 @@ def build_mcp_server(config: AppConfig, panel: PanelClient, mail: MailClient) ->
         if target:
             return node_map.get(target)
         for n in config.nodes:
+            if n.is_sui and n.cluster_master:
+                return n
+        for n in config.nodes:
             if n.is_sui and n.has_session_creds:
                 return n
         for n in config.nodes:
@@ -194,6 +197,8 @@ def build_mcp_server(config: AppConfig, panel: PanelClient, mail: MailClient) ->
                 errors.append(f"status: {_redact_node_text(str(status_res), node)}")
             else:
                 for k in (
+                    "app_version",
+                    "core_version",
                     "uptime",
                     "core_state",
                     "xray_state",
