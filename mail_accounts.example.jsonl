@@ -1,0 +1,6 @@
+# Mail accounts example (JSONL: one JSON object per line, # comments allowed)
+# Prefer MAIL_ACCOUNT_<NAME> env vars in Cloud Run, or point MAIL_ACCOUNTS_JSONL_FILE here.
+# NetEase 163 automatically sends RFC 2971 IMAP ID before SELECT.
+{"account":"qq_main","provider":"qq","email":"your_qq_main@qq.com","auth_code":"replace_qq_auth_code"}
+{"account":"163_main","provider":"163","email":"your_name@163.com","auth_code":"replace_163_auth_code"}
+{"account":"hotmail_1","provider":"outlook","email":"your_name@hotmail.com","client_id":"replace_azure_client_id","refresh_token":"replace_ms_graph_refresh_token","tenant_id":"consumers"}

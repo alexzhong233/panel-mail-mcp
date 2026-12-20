@@ -1,0 +1,26 @@
+# Secrets & local environment files (NEVER commit)
+env.yaml
+env.yml
+*.env
+.env
+.env.*
+nodes.jsonl
+mail_accounts.jsonl
+*.zip
+*.tar.gz
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

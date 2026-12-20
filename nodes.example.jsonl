@@ -1,0 +1,5 @@
+# VPS Panel nodes example (JSONL: one JSON object per line, # comments allowed)
+# Prefer PANEL_NODE_<NAME> / XUI_NODE_<NAME> env vars in Cloud Run, or point PANEL_NODES_JSONL_FILE here.
+{"name":"tokyo","region":"JP","panel_type":"2sui","base_url":"https://jp.example.com:2053/your-secret-base","api_token":"replace_2sui_api_token","username":"replace_user","password":"replace_password","verify_tls":true}
+{"name":"us-west","region":"US","panel_type":"2sui","base_url":"https://us.example.com:2053/your-secret-base","api_token":"replace_2sui_api_token","verify_tls":true}
+{"name":"legacy-xui","region":"HK","panel_type":"xui","base_url":"https://hk.example.com:2053/your-secret-base","username":"replace_user","password":"replace_password","verify_tls":true}
