@@ -9,18 +9,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import html
 import imaplib
-import json
 import logging
 import re
 import time
-from datetime import datetime, timezone
 from email import message_from_bytes
 from email.header import decode_header, make_header
 from email.message import Message
 from html.parser import HTMLParser
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -96,6 +94,18 @@ def _make_snippet(text: str, max_len: int = 160) -> str:
     return one_line[: max_len - 1].rstrip() + "…"
 
 
+def _validate_imap_uid(uid: str) -> str:
+    clean = uid.strip()
+    if not re.fullmatch(r"\d+", clean):
+        raise ValueError(f"Invalid IMAP UID '{clean}'; expected digits only.")
+    return clean
+
+
+def _escape_imap_quoted(value: str) -> str:
+    clean = value.replace("\r", " ").replace("\n", " ")
+    return clean.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def _extract_email_body_and_attachments(msg: Message) -> tuple[str, list[dict[str, Any]]]:
     plain_parts: list[str] = []
     html_parts: list[str] = []
@@ -153,7 +163,7 @@ def _extract_email_body_and_attachments(msg: Message) -> tuple[str, list[dict[st
 
 def _send_imap_id(conn: imaplib.IMAP4_SSL, account: MailAccount) -> None:
     """Send RFC 2971 ID command required by NetEase 163 before SELECT."""
-    contact = account.email or "user@example.com"
+    contact = _escape_imap_quoted(account.email or "user@example.com")
     id_args = (
         f'("name" "3xui-mail-mcp" "version" "1.0.0" '
         f'"vendor" "personal" "contact" "{contact}")'
@@ -215,7 +225,7 @@ def _decode_imap_utf7(raw: str) -> str:
 
 def _quote_imap_mailbox(name: str) -> str:
     encoded = _encode_imap_utf7(name.strip())
-    escaped = encoded.replace("\\", "\\\\").replace('"', '\\"')
+    escaped = _escape_imap_quoted(encoded)
     return f'"{escaped}"'
 
 
@@ -272,10 +282,20 @@ def _imap_has_capability(conn: imaplib.IMAP4_SSL, cap: str) -> bool:
     )
 
 
-def _imap_connect(account: MailAccount, folder: str, readonly: bool = True) -> imaplib.IMAP4_SSL:
-    conn = imaplib.IMAP4_SSL(account.imap_host, account.imap_port, timeout=15)
+def _imap_connect(
+    account: MailAccount,
+    folder: str,
+    readonly: bool = True,
+    timeout: float = 15.0,
+) -> imaplib.IMAP4_SSL:
+    conn = imaplib.IMAP4_SSL(account.imap_host, account.imap_port, timeout=timeout)
     try:
         conn.login(account.email, account.auth_code)
+        try:
+            # Refresh capabilities post-login so MOVE/UIDPLUS are detected accurately.
+            conn.capability()
+        except Exception as exc:
+            logger.debug("Post-login CAPABILITY refresh failed for %s: %s", account.name, exc)
         if account.send_imap_id:
             _send_imap_id(conn, account)
         status, _ = conn.select(_quote_imap_mailbox(folder), readonly=readonly)
@@ -295,16 +315,18 @@ def _imap_mark_read_sync(
     message_ids: list[str],
     read: bool,
     folder: str,
+    timeout: float = 15.0,
 ) -> list[dict[str, Any]]:
-    conn = _imap_connect(account, folder, readonly=False)
+    conn = _imap_connect(account, folder, readonly=False, timeout=timeout)
     flag_op = "+FLAGS.SILENT" if read else "-FLAGS.SILENT"
     results: list[dict[str, Any]] = []
     try:
         for mid in message_ids:
-            uid = mid.strip()
-            if not uid:
+            raw_uid = mid.strip()
+            if not raw_uid:
                 continue
             try:
+                uid = _validate_imap_uid(raw_uid)
                 st, _ = conn.uid("STORE", uid.encode("ascii"), flag_op, "(\\Seen)")
                 ok = st == "OK"
                 results.append(
@@ -323,7 +345,7 @@ def _imap_mark_read_sync(
                 results.append(
                     {
                         "account": account.name,
-                        "id": uid,
+                        "id": raw_uid,
                         "action": "mark_read" if read else "mark_unread",
                         "ok": False,
                         "error": account.redact(str(exc)),
@@ -343,12 +365,13 @@ def _imap_move_messages_sync(
     target_folder: str | None,
     source_folder: str,
     action_label: str = "move",
+    timeout: float = 15.0,
 ) -> list[dict[str, Any]]:
     r"""Safely move messages using UID MOVE or UID COPY + \Deleted + selective UID EXPUNGE.
 
     Never issues bare EXPUNGE or permanent delete.
     """
-    conn = _imap_connect(account, source_folder, readonly=False)
+    conn = _imap_connect(account, source_folder, readonly=False, timeout=timeout)
     try:
         resolved_target = (
             target_folder.strip()
@@ -361,10 +384,11 @@ def _imap_move_messages_sync(
 
         results: list[dict[str, Any]] = []
         for mid in message_ids:
-            uid = mid.strip()
-            if not uid:
+            raw_uid = mid.strip()
+            if not raw_uid:
                 continue
             try:
+                uid = _validate_imap_uid(raw_uid)
                 if supports_move:
                     st, _ = conn.uid("MOVE", uid.encode("ascii"), encoded_target)
                     ok = st == "OK"
@@ -400,8 +424,24 @@ def _imap_move_messages_sync(
                     continue
 
                 st_del, _ = conn.uid("STORE", uid.encode("ascii"), "+FLAGS.SILENT", "(\\Deleted)")
+                if st_del != "OK":
+                    results.append(
+                        {
+                            "account": account.name,
+                            "id": uid,
+                            "action": action_label,
+                            "from_folder": source_folder,
+                            "to_folder": resolved_target,
+                            "method": "copy_only",
+                            "ok": False,
+                            "source_flagged_deleted": False,
+                            "error": f"Copied to destination, but IMAP STORE \\Deleted returned {st_del}",
+                        }
+                    )
+                    continue
+
                 expunged = False
-                if st_del == "OK" and supports_uidplus:
+                if supports_uidplus:
                     st_exp, _ = conn.uid("EXPUNGE", uid.encode("ascii"))
                     expunged = st_exp == "OK"
                 results.append(
@@ -414,7 +454,7 @@ def _imap_move_messages_sync(
                             "to_folder": resolved_target,
                             "method": "copy_uid_expunge" if expunged else "copy_flag_deleted",
                             "ok": True,
-                            "source_flagged_deleted": (not expunged) if st_del == "OK" else False,
+                            "source_flagged_deleted": not expunged,
                         }
                     )
                 )
@@ -422,7 +462,7 @@ def _imap_move_messages_sync(
                 results.append(
                     {
                         "account": account.name,
-                        "id": uid,
+                        "id": raw_uid,
                         "action": action_label,
                         "from_folder": source_folder,
                         "to_folder": resolved_target,
@@ -444,23 +484,23 @@ def _imap_list_messages_sync(
     unread_only: bool,
     query: str,
     folder: str,
+    timeout: float = 15.0,
 ) -> list[dict[str, Any]]:
-    conn = _imap_connect(account, folder)
+    conn = _imap_connect(account, folder, timeout=timeout)
     try:
         criteria: list[str] = ["UNSEEN"] if unread_only else ["ALL"]
-        if query.strip():
+        q_clean = query.strip()
+        if q_clean and q_clean.isascii():
             # Keep ASCII-safe IMAP SEARCH; for non-ASCII fall back to local filtering.
-            q_clean = query.strip()
-            if q_clean.isascii():
-                escaped = q_clean.replace("\\", "\\\\").replace('"', '\\"')
-                criteria = criteria + ["TEXT", f'"{escaped}"'] if unread_only else ["TEXT", f'"{escaped}"']
+            escaped = _escape_imap_quoted(q_clean)
+            criteria = criteria + ["TEXT", f'"{escaped}"'] if unread_only else ["TEXT", f'"{escaped}"']
         status, data = conn.uid("SEARCH", None, *criteria)
         if status != "OK" or not data or not data[0]:
             return []
 
         uids = data[0].split()
         # Fetch newest first (slice a modest buffer when filtering non-ASCII locally)
-        local_q = query.strip().lower() if query.strip() and not query.strip().isascii() else ""
+        local_q = q_clean.lower() if q_clean and not q_clean.isascii() else ""
         scan_count = max(limit * 4, 40) if local_q else limit
         target_uids = list(reversed(uids[-scan_count:]))
 
@@ -514,12 +554,14 @@ def _imap_read_message_sync(
     message_id: str,
     folder: str,
     max_chars: int,
+    timeout: float = 15.0,
 ) -> dict[str, Any]:
-    conn = _imap_connect(account, folder)
+    uid = _validate_imap_uid(message_id)
+    conn = _imap_connect(account, folder, timeout=timeout)
     try:
-        st, msg_data = conn.uid("FETCH", message_id.encode("ascii"), "(FLAGS BODY.PEEK[])")
+        st, msg_data = conn.uid("FETCH", uid.encode("ascii"), "(FLAGS BODY.PEEK[])")
         if st != "OK" or not msg_data:
-            raise RuntimeError(f"Message UID '{message_id}' not found in '{folder}'.")
+            raise RuntimeError(f"Message UID '{uid}' not found in '{folder}'.")
         flags_blob = b""
         raw_bytes = b""
         for part in msg_data:
@@ -527,7 +569,7 @@ def _imap_read_message_sync(
                 flags_blob += part[0] or b""
                 raw_bytes = part[1] or b""
         if not raw_bytes:
-            raise RuntimeError(f"Message UID '{message_id}' had empty content.")
+            raise RuntimeError(f"Message UID '{uid}' had empty content.")
 
         msg = message_from_bytes(raw_bytes)
         body_text, attachments = _extract_email_body_and_attachments(msg)
@@ -538,7 +580,7 @@ def _imap_read_message_sync(
         return _compact_dict(
             {
                 "account": account.name,
-                "id": message_id,
+                "id": uid,
                 "folder": folder,
                 "subject": _decode_mime_header(msg.get("Subject")) or "(no subject)",
                 "from": _decode_mime_header(msg.get("From")),
@@ -563,37 +605,44 @@ class MailClient:
     def __init__(self, timeout: float = 15.0) -> None:
         self._timeout = timeout
         self._outlook_tokens: dict[str, tuple[str, float]] = {}
+        self._outlook_locks: dict[str, asyncio.Lock] = {}
 
     async def _get_outlook_access_token(self, account: MailAccount) -> str:
         cached = self._outlook_tokens.get(account.name)
         if cached and time.time() < cached[1] - 60:
             return cached[0]
 
-        token_url = f"https://login.microsoftonline.com/{account.tenant_id}/oauth2/v2.0/token"
-        form: dict[str, str] = {
-            "client_id": account.client_id,
-            "grant_type": "refresh_token",
-            "refresh_token": account.refresh_token,
-            "scope": "https://graph.microsoft.com/Mail.ReadWrite offline_access",
-        }
-        if account.client_secret:
-            form["client_secret"] = account.client_secret
+        lock = self._outlook_locks.setdefault(account.name, asyncio.Lock())
+        async with lock:
+            cached = self._outlook_tokens.get(account.name)
+            if cached and time.time() < cached[1] - 60:
+                return cached[0]
 
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
-            resp = await client.post(token_url, data=form)
-            if resp.status_code != 200:
-                raise RuntimeError(
-                    account.redact(
-                        f"Outlook token refresh failed (HTTP {resp.status_code}): {resp.text[:300]}"
+            token_url = f"https://login.microsoftonline.com/{quote(account.tenant_id, safe='')}/oauth2/v2.0/token"
+            form: dict[str, str] = {
+                "client_id": account.client_id,
+                "grant_type": "refresh_token",
+                "refresh_token": account.refresh_token,
+                "scope": "https://graph.microsoft.com/Mail.ReadWrite offline_access",
+            }
+            if account.client_secret:
+                form["client_secret"] = account.client_secret
+
+            async with httpx.AsyncClient(timeout=self._timeout) as client:
+                resp = await client.post(token_url, data=form)
+                if resp.status_code != 200:
+                    raise RuntimeError(
+                        account.redact(
+                            f"Outlook token refresh failed (HTTP {resp.status_code}): {resp.text[:300]}"
+                        )
                     )
-                )
-            body = resp.json()
-        access_token = str(body.get("access_token") or "")
-        expires_in = int(body.get("expires_in") or 3600)
-        if not access_token:
-            raise RuntimeError("Outlook token refresh response missing access_token.")
-        self._outlook_tokens[account.name] = (access_token, time.time() + expires_in)
-        return access_token
+                body = resp.json()
+            access_token = str(body.get("access_token") or "")
+            expires_in = int(body.get("expires_in") or 3600)
+            if not access_token:
+                raise RuntimeError("Outlook token refresh response missing access_token.")
+            self._outlook_tokens[account.name] = (access_token, time.time() + expires_in)
+            return access_token
 
     async def _outlook_list_messages(
         self,
@@ -604,16 +653,8 @@ class MailClient:
         folder: str,
     ) -> list[dict[str, Any]]:
         token = await self._get_outlook_access_token(account)
-        folder_map = {
-            "inbox": "inbox",
-            "sent": "sentitems",
-            "sentitems": "sentitems",
-            "drafts": "drafts",
-            "junk": "junkemail",
-            "trash": "deleteditems",
-        }
-        well_known = folder_map.get(folder.strip().lower(), folder.strip())
-        url = f"https://graph.microsoft.com/v1.0/me/mailFolders/{well_known}/messages"
+        resolved = self._resolve_outlook_folder(folder)
+        url = f"https://graph.microsoft.com/v1.0/me/mailFolders/{quote(resolved, safe='')}/messages"
         params: dict[str, str] = {
             "$top": str(limit),
             "$select": "id,subject,from,receivedDateTime,isRead,bodyPreview",
@@ -668,7 +709,7 @@ class MailClient:
     ) -> dict[str, Any]:
         token = await self._get_outlook_access_token(account)
         headers = {"Authorization": f"Bearer {token}"}
-        msg_url = f"https://graph.microsoft.com/v1.0/me/messages/{message_id}"
+        msg_url = f"https://graph.microsoft.com/v1.0/me/messages/{quote(message_id, safe='')}"
         params = {
             "$select": "id,subject,from,toRecipients,receivedDateTime,isRead,body,hasAttachments"
         }
@@ -751,7 +792,13 @@ class MailClient:
                 account, safe_limit, unread_only, query, folder
             )
         return await asyncio.to_thread(
-            _imap_list_messages_sync, account, safe_limit, unread_only, query, folder
+            _imap_list_messages_sync,
+            account,
+            safe_limit,
+            unread_only,
+            query,
+            folder,
+            self._timeout,
         )
 
     async def read_message(
@@ -766,7 +813,7 @@ class MailClient:
         if account.provider == "outlook":
             return await self._outlook_read_message(account, message_id, safe_max)
         return await asyncio.to_thread(
-            _imap_read_message_sync, account, message_id, folder, safe_max
+            _imap_read_message_sync, account, message_id, folder, safe_max, self._timeout
         )
 
     @staticmethod
@@ -822,7 +869,7 @@ class MailClient:
             results: list[dict[str, Any]] = []
             async with httpx.AsyncClient(timeout=self._timeout) as client:
                 for mid in clean_ids:
-                    url = f"https://graph.microsoft.com/v1.0/me/messages/{mid}"
+                    url = f"https://graph.microsoft.com/v1.0/me/messages/{quote(mid, safe='')}"
                     resp = await client.patch(url, headers=headers, json={"isRead": bool(read)})
                     ok = resp.status_code == 200
                     results.append(
@@ -840,7 +887,9 @@ class MailClient:
                     )
             return results
 
-        return await asyncio.to_thread(_imap_mark_read_sync, account, clean_ids, read, folder)
+        return await asyncio.to_thread(
+            _imap_mark_read_sync, account, clean_ids, read, folder, self._timeout
+        )
 
     async def move_messages(
         self,
@@ -883,7 +932,7 @@ class MailClient:
             results: list[dict[str, Any]] = []
             async with httpx.AsyncClient(timeout=self._timeout) as client:
                 for mid in clean_ids:
-                    url = f"https://graph.microsoft.com/v1.0/me/messages/{mid}/move"
+                    url = f"https://graph.microsoft.com/v1.0/me/messages/{quote(mid, safe='')}/move"
                     resp = await client.post(url, headers=headers, json={"destinationId": dest})
                     ok = resp.status_code in {200, 201}
                     results.append(
@@ -910,6 +959,5 @@ class MailClient:
             target_folder,
             source_folder,
             action_label,
+            self._timeout,
         )
-
-

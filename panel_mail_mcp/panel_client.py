@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from datetime import datetime, timezone
@@ -13,6 +14,51 @@ from urllib.parse import urlsplit
 import httpx
 
 from .config import PanelNode, _compact_dict, _redact_node_text
+
+logger = logging.getLogger("panel_mail_mcp.panel")
+
+_SENSITIVE_RAW_KEYS = {
+    "password",
+    "pass",
+    "privatekey",
+    "private_key",
+    "psk",
+    "secret",
+    "api_token",
+    "token",
+    "uuid",
+    "id",
+    "shortids",
+    "short_ids",
+    "users",
+    "auth",
+}
+
+
+def _sanitize_raw(value: Any, _depth: int = 0) -> Any:
+    """Recursively redact sensitive keys from raw panel JSON returned when detail=True."""
+    if _depth > 8:
+        return "[TRUNCATED]"
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            kl = str(k).lower()
+            if kl in _SENSITIVE_RAW_KEYS and kl != "id":
+                out[k] = "[REDACTED]"
+            elif kl == "id" and isinstance(v, str) and len(v) >= 16:
+                out[k] = "[REDACTED]"
+            elif kl == "settings" and isinstance(v, str) and v.strip().startswith("{"):
+                try:
+                    parsed = json.loads(v)
+                    out[k] = _sanitize_raw(parsed, _depth + 1)
+                except Exception:
+                    out[k] = "[REDACTED]"
+            else:
+                out[k] = _sanitize_raw(v, _depth + 1)
+        return out
+    if isinstance(value, list):
+        return [_sanitize_raw(item, _depth + 1) for item in value]
+    return value
 
 
 def _bytes_to_gb(val: int | float | None) -> float:
@@ -71,8 +117,8 @@ def _extract_clients_compact(inbound: dict[str, Any]) -> list[dict[str, Any]]:
             parsed = json.loads(raw_settings)
             if isinstance(parsed, dict) and isinstance(parsed.get("clients"), list):
                 settings_clients = [c for c in parsed["clients"] if isinstance(c, dict)]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to parse inbound settings JSON: %s", exc)
     elif isinstance(raw_settings, dict) and isinstance(raw_settings.get("clients"), list):
         settings_clients = [c for c in raw_settings["clients"] if isinstance(c, dict)]
 
@@ -176,8 +222,8 @@ class PanelClient:
                     text = resp.text.strip()
                     if text and "<" not in text and len(text) < 256:
                         return text
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("CSRF endpoint fetch failed for %s: %s", node.name, _redact_node_text(str(exc), node))
 
         try:
             page = await client.get(f"{node.base_url}/")
@@ -188,8 +234,8 @@ class PanelClient:
                 token = _extract_csrf_from_html(page.text)
                 if token:
                     return token
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("CSRF HTML fallback failed for %s: %s", node.name, _redact_node_text(str(exc), node))
         return ""
 
     async def _login_xui(self, client: httpx.AsyncClient, node: PanelNode) -> str:
@@ -281,12 +327,16 @@ class PanelClient:
     async def fetch_traffic(self, node: PanelNode, detail: bool = False) -> dict[str, Any]:
         if node.is_sui:
             async with httpx.AsyncClient(
-                verify=node.verify_tls, timeout=self._timeout, follow_redirects=True
+                verify=node.verify_tls, timeout=self._timeout, follow_redirects=False
             ) as client:
                 inb_body = await self._get_json(client, node, ["/apiv2/inbounds", "/api/inbounds"])
                 cl_body = await self._get_json(client, node, ["/apiv2/clients", "/api/clients"])
             inbounds = (inb_body.get("obj") or {}).get("inbounds") or []
             raw_clients = (cl_body.get("obj") or {}).get("clients") or []
+            if not isinstance(inbounds, list):
+                inbounds = []
+            if not isinstance(raw_clients, list):
+                raw_clients = []
             total_up = sum(int(c.get("up") or 0) for c in raw_clients if isinstance(c, dict))
             total_down = sum(int(c.get("down") or 0) for c in raw_clients if isinstance(c, dict))
             node_clients = [
@@ -330,7 +380,7 @@ class PanelClient:
                     }
                 )
                 if detail:
-                    entry["raw"] = ib
+                    entry["raw"] = _sanitize_raw(ib)
                 items.append(entry)
             summary_row = _compact_dict(
                 {
@@ -350,7 +400,7 @@ class PanelClient:
             return summary_row
 
         async with httpx.AsyncClient(
-            verify=node.verify_tls, timeout=self._timeout, follow_redirects=True
+            verify=node.verify_tls, timeout=self._timeout, follow_redirects=False
         ) as client:
             body = await self._get_json(
                 client,
@@ -392,7 +442,7 @@ class PanelClient:
             if clients:
                 entry["clients"] = clients
             if detail:
-                entry["raw"] = ib
+                entry["raw"] = _sanitize_raw(ib)
             items.append(entry)
 
         return _compact_dict(
@@ -412,7 +462,7 @@ class PanelClient:
     async def fetch_status(self, node: PanelNode, detail: bool = False) -> dict[str, Any]:
         if node.is_sui:
             async with httpx.AsyncClient(
-                verify=node.verify_tls, timeout=self._timeout, follow_redirects=True
+                verify=node.verify_tls, timeout=self._timeout, follow_redirects=False
             ) as client:
                 body = await self._get_json(
                     client,
@@ -465,11 +515,11 @@ class PanelClient:
                 }
             )
             if detail:
-                result["raw"] = obj
+                result["raw"] = _sanitize_raw(obj)
             return result
 
         async with httpx.AsyncClient(
-            verify=node.verify_tls, timeout=self._timeout, follow_redirects=True
+            verify=node.verify_tls, timeout=self._timeout, follow_redirects=False
         ) as client:
             body = await self._get_json(
                 client,
@@ -514,7 +564,7 @@ class PanelClient:
             }
         )
         if detail:
-            result["raw"] = obj
+            result["raw"] = _sanitize_raw(obj)
         return result
 
     async def fetch_onlines(self, node: PanelNode) -> dict[str, Any]:
@@ -529,7 +579,7 @@ class PanelClient:
                 }
             )
         async with httpx.AsyncClient(
-            verify=node.verify_tls, timeout=self._timeout, follow_redirects=True
+            verify=node.verify_tls, timeout=self._timeout, follow_redirects=False
         ) as client:
             onl_body = await self._get_json(client, node, ["/apiv2/onlines", "/api/onlines"])
             ips: list[Any] = []
@@ -540,8 +590,8 @@ class PanelClient:
                 raw_ips = (ip_body.get("obj") or {}).get("ips")
                 if isinstance(raw_ips, list):
                     ips = raw_ips
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("onlineIps fetch failed for %s: %s", node.name, _redact_node_text(str(exc), node))
         obj = onl_body.get("obj") or {}
         return _compact_dict(
             {
@@ -563,14 +613,19 @@ class PanelClient:
             raise RuntimeError("targetStats is only supported on 2S-UI nodes.")
         clamped = max(1, min(int(limit), 100))
         async with httpx.AsyncClient(
-            verify=node.verify_tls, timeout=self._timeout, follow_redirects=True
+            verify=node.verify_tls, timeout=self._timeout, follow_redirects=False
         ) as client:
             headers = await self._login_sui_session(client, node)
-            resp = await client.get(
-                f"{node.base_url}/api/targetStats?limit={clamped}",
-                headers=headers,
-            )
-            resp.raise_for_status()
+            try:
+                resp = await client.get(
+                    f"{node.base_url}/api/targetStats?limit={clamped}",
+                    headers=headers,
+                )
+                resp.raise_for_status()
+            except Exception as exc:
+                raise RuntimeError(
+                    _redact_node_text(f"targetStats request failed on '{node.name}': {exc}", node)
+                ) from exc
             body = resp.json()
         if not isinstance(body, dict) or not body.get("success", False):
             msg = _redact_node_text(str((body or {}).get("msg", "failed")), node)
@@ -620,7 +675,7 @@ class PanelClient:
         if not master.is_sui:
             raise RuntimeError("Cluster inspection is only supported on 2S-UI master nodes.")
         async with httpx.AsyncClient(
-            verify=master.verify_tls, timeout=max(self._timeout, 20.0), follow_redirects=True
+            verify=master.verify_tls, timeout=max(self._timeout, 20.0), follow_redirects=False
         ) as client:
             headers = await self._login_sui_session(client, master)
             resp = await client.get(f"{master.base_url}/api/nodes", headers=headers)
@@ -684,12 +739,15 @@ class PanelClient:
         if not master.is_sui:
             raise RuntimeError("Cluster reconciliation is only supported on 2S-UI master nodes.")
         async with httpx.AsyncClient(
-            verify=master.verify_tls, timeout=max(self._timeout, 25.0), follow_redirects=True
+            verify=master.verify_tls, timeout=max(self._timeout, 25.0), follow_redirects=False
         ) as client:
             headers = await self._login_sui_session(client, master)
             resp = await client.get(f"{master.base_url}/api/nodes", headers=headers)
             resp.raise_for_status()
             body = resp.json()
+            if not isinstance(body, dict) or not body.get("success", False):
+                msg = _redact_node_text(str((body or {}).get("msg", "failed")), master)
+                raise RuntimeError(f"Failed to list cluster nodes on '{master.name}': {msg}")
             cluster_nodes = (body.get("obj") or {}).get("nodes") or []
             targets = [
                 m
