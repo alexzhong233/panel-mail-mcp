@@ -28,6 +28,22 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _parse_bool(value: Any, default: bool = False) -> bool:
+    """Safely parse JSON/env booleans so string 'false' evaluates to False."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off", ""}:
+        return False
+    return default
+
+
 def _normalize_base_url(raw: str) -> str:
     """Strip trailing slashes and an accidental trailing /panel segment."""
     url = raw.strip().rstrip("/")
@@ -228,11 +244,19 @@ def _panel_node_from_dict(
     username = str(item.get("username", "")).strip()
     password = str(item.get("password", ""))
     region = str(item.get("region", "")).strip()
-    verify_tls = bool(item.get("verify_tls", True))
+    verify_tls = _parse_bool(item.get("verify_tls"), default=True)
     panel_type = _normalize_panel_type(str(item.get("panel_type", "xui")))
-    cluster_master = bool(item.get("cluster_master") or item.get("master") or False)
+    cluster_master = _parse_bool(
+        item.get("cluster_master") if "cluster_master" in item else item.get("master"),
+        default=False,
+    )
     if not name or not base_url:
         raise RuntimeError(f"{label} is missing required field(s): name, base_url.")
+    parsed_url = urlsplit(base_url)
+    if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
+        raise RuntimeError(
+            f"{label} base_url must be a valid http:// or https:// URL."
+        )
     if not api_token and (not username or not password):
         raise RuntimeError(
             f"{label} must provide either api_token or both username and password."
@@ -273,9 +297,11 @@ def load_nodes() -> list[PanelNode]:
         if not isinstance(obj, dict):
             raise RuntimeError(f"{key} must be a single JSON object.")
         node = _panel_node_from_dict(obj, key, default_name=suffix.lower())
-        if node.name not in seen_names:
-            seen_names.add(node.name)
-            nodes.append(node)
+        if node.name in seen_names:
+            logger.warning("Duplicate node name '%s' from %s ignored.", node.name, key)
+            continue
+        seen_names.add(node.name)
+        nodes.append(node)
 
     # 2. Backward-compatible JSONL / JSONL_FILE / JSON array
     raw, label = _read_config_source(
@@ -285,9 +311,13 @@ def load_nodes() -> list[PanelNode]:
     if raw:
         for idx, item in enumerate(_parse_jsonl_or_json_array(raw, label)):
             node = _panel_node_from_dict(item, f"{label}[{idx}]")
-            if node.name not in seen_names:
-                seen_names.add(node.name)
-                nodes.append(node)
+            if node.name in seen_names:
+                logger.warning(
+                    "Duplicate node name '%s' from %s[%d] ignored.", node.name, label, idx
+                )
+                continue
+            seen_names.add(node.name)
+            nodes.append(node)
 
     if not nodes:
         logger.warning(
@@ -341,7 +371,7 @@ def _mail_account_from_dict(
         imap_host=str(item.get("imap_host", default_host)).strip() or default_host,
         imap_port=int(item.get("imap_port", 993)),
         auth_code=auth_code,
-        send_imap_id=bool(item.get("send_imap_id", provider == "163")),
+        send_imap_id=_parse_bool(item.get("send_imap_id"), default=(provider == "163")),
     )
 
 
@@ -379,9 +409,13 @@ def load_mail_accounts() -> list[MailAccount]:
             acct = _mail_account_from_dict(
                 obj, key, default_provider=def_provider, default_name=def_name
             )
-            if acct.name not in seen_names:
-                seen_names.add(acct.name)
-                accounts.append(acct)
+            if acct.name in seen_names:
+                logger.warning(
+                    "Duplicate mail account '%s' from %s ignored.", acct.name, key
+                )
+                break
+            seen_names.add(acct.name)
+            accounts.append(acct)
             break
 
     raw, label = _read_config_source(
@@ -392,6 +426,12 @@ def load_mail_accounts() -> list[MailAccount]:
         for idx, item in enumerate(_parse_jsonl_or_json_array(raw, label)):
             acct = _mail_account_from_dict(item, label, idx)
             if acct.name in seen_names:
+                logger.warning(
+                    "Duplicate mail account '%s' from %s[%d] ignored.",
+                    acct.name,
+                    label,
+                    idx,
+                )
                 continue
             seen_names.add(acct.name)
             accounts.append(acct)

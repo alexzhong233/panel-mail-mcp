@@ -13,6 +13,7 @@ from .mail_client import MailClient
 from .panel_client import PanelClient
 
 logger = logging.getLogger("panel_mail_mcp.tools")
+_MAX_MAIL_BATCH = 50
 
 
 def build_mcp_server(config: AppConfig, panel: PanelClient, mail: MailClient) -> Any:
@@ -75,7 +76,7 @@ def build_mcp_server(config: AppConfig, panel: PanelClient, mail: MailClient) ->
         """Get traffic and inbound/client summaries for one node as compact JSONL.
 
         Line 1 is the node summary; subsequent lines are individual inbounds.
-        Set detail=True only when raw inbound JSON config is needed.
+        Set detail=True only when redacted inbound JSON config is needed.
         """
         node = node_map.get(node_name.strip())
         if not node:
@@ -429,6 +430,13 @@ def build_mcp_server(config: AppConfig, panel: PanelClient, mail: MailClient) ->
         dry_run: bool = False,
     ) -> str:
         """Batch mark emails as read (read=True) or unread (read=False). Supports dry_run preview."""
+        if len(message_ids) > _MAX_MAIL_BATCH:
+            return _to_jsonl(
+                {
+                    "ok": False,
+                    "error": f"Too many message_ids ({len(message_ids)}); maximum per call is {_MAX_MAIL_BATCH}.",
+                }
+            )
         acct = mail_map.get(account.strip())
         if not acct:
             return _to_jsonl(
@@ -461,6 +469,13 @@ def build_mcp_server(config: AppConfig, panel: PanelClient, mail: MailClient) ->
         dry_run: bool = False,
     ) -> str:
         """Safely move emails to target_folder (supports Chinese IMAP folder names via RFC 3501 UTF-7)."""
+        if len(message_ids) > _MAX_MAIL_BATCH:
+            return _to_jsonl(
+                {
+                    "ok": False,
+                    "error": f"Too many message_ids ({len(message_ids)}); maximum per call is {_MAX_MAIL_BATCH}.",
+                }
+            )
         acct = mail_map.get(account.strip())
         if not acct:
             return _to_jsonl(
@@ -493,6 +508,13 @@ def build_mcp_server(config: AppConfig, panel: PanelClient, mail: MailClient) ->
         dry_run: bool = False,
     ) -> str:
         """Safely move emails to Trash / 已删除 / Deleted Items (NO permanent delete or empty trash)."""
+        if len(message_ids) > _MAX_MAIL_BATCH:
+            return _to_jsonl(
+                {
+                    "ok": False,
+                    "error": f"Too many message_ids ({len(message_ids)}); maximum per call is {_MAX_MAIL_BATCH}.",
+                }
+            )
         acct = mail_map.get(account.strip())
         if not acct:
             return _to_jsonl(

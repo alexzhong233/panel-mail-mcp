@@ -118,7 +118,10 @@ def _verify_pkce(
         return False
     method = (code_challenge_method or "plain").strip()
     if method == "S256":
-        digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+        try:
+            digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+        except UnicodeEncodeError:
+            return False
         computed = _b64url_encode(digest)
         return hmac.compare_digest(computed, code_challenge)
     if method == "plain":
@@ -306,8 +309,6 @@ def build_oauth_routes(cfg: AppConfig, replay_cache: ReplayCache) -> list[Route]
             ],
             "scopes_supported": ["read"],
         }
-        if cfg.allow_dcr:
-            doc["registration_endpoint"] = f"{base_url}/register"
         return JSONResponse(doc, headers={"Cache-Control": "public, max-age=300"})
 
     async def authorize_endpoint(request: Request) -> Response:
@@ -369,8 +370,11 @@ def build_oauth_routes(cfg: AppConfig, replay_cache: ReplayCache) -> list[Route]
             except Exception:
                 return _oauth_json_error("invalid_request", "Invalid JSON body.")
         else:
-            form = await request.form()
-            params = {str(k): str(v) for k, v in form.items()}
+            try:
+                form = await request.form()
+                params = {str(k): str(v) for k, v in form.items()}
+            except Exception:
+                return _oauth_json_error("invalid_request", "Invalid form body.")
 
         client_id, client_secret = _extract_client_credentials(request, params)
         if not hmac.compare_digest(
@@ -397,9 +401,8 @@ def build_oauth_routes(cfg: AppConfig, replay_cache: ReplayCache) -> list[Route]
                 return _oauth_json_error(
                     "invalid_grant", "Authorization code client mismatch."
                 )
-            if redirect_uri and not hmac.compare_digest(
-                str(payload.get("ruri", "")), redirect_uri
-            ):
+            expected_ruri = str(payload.get("ruri", ""))
+            if expected_ruri and not hmac.compare_digest(expected_ruri, redirect_uri):
                 return _oauth_json_error("invalid_grant", "redirect_uri mismatch.")
             if not _verify_pkce(
                 code_verifier, payload.get("cc") or None, payload.get("ccm") or None
@@ -443,32 +446,12 @@ def build_oauth_routes(cfg: AppConfig, replay_cache: ReplayCache) -> list[Route]
             "Supported grant types: authorization_code, refresh_token.",
         )
 
-    async def register_endpoint(request: Request) -> JSONResponse:
-        if not cfg.allow_dcr:
-            return _oauth_json_error(
-                "invalid_request",
-                "Dynamic client registration is disabled; use configured static OAUTH_CLIENT_ID and OAUTH_CLIENT_SECRET.",
-                status_code=501,
-            )
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
-        redirect_uris = body.get("redirect_uris") if isinstance(body, dict) else []
-        if not isinstance(redirect_uris, list):
-            redirect_uris = []
-        return JSONResponse(
-            {
-                "client_id": cfg.oauth_client_id,
-                "client_secret": cfg.oauth_client_secret,
-                "client_id_issued_at": int(time.time()),
-                "redirect_uris": redirect_uris,
-                "grant_types": ["authorization_code", "refresh_token"],
-                "response_types": ["code"],
-                "token_endpoint_auth_method": "client_secret_post",
-            },
-            status_code=201,
-            headers={"Cache-Control": "no-store"},
+    async def register_endpoint(_request: Request) -> JSONResponse:
+        # Never expose the static OAUTH_CLIENT_SECRET over an unauthenticated endpoint.
+        return _oauth_json_error(
+            "invalid_request",
+            "Unauthenticated dynamic client registration is disabled; use configured static OAUTH_CLIENT_ID and OAUTH_CLIENT_SECRET.",
+            status_code=501,
         )
 
     return [
